@@ -1,32 +1,41 @@
-use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, MiscCode};
-use std::fs;
-use std::time::{Duration, Instant};
+use color_eyre::eyre::{ContextCompat, bail};
+use evdev::{Device, EventType, InputEvent, KeyCode, uinput::VirtualDevice};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
 
-// Your G915's keyboard interface (the c539 receiver is the mouse).
-const VENDOR: u16 = 0x046d;
-const PRODUCT: u16 = 0xc541;
-// Measured chatter: re-press 22 ms after release. 28 ms leaves margin.
 const DEBOUNCE: Duration = Duration::from_millis(28);
 
-fn find_keyboard() -> Result<Device, Box<dyn std::error::Error>> {
+fn find_keyboard() -> color_eyre::Result<Device> {
     for entry in fs::read_dir("/dev/input")? {
         let path = entry?.path();
-        if !path.to_string_lossy().starts_with("/dev/input/event") {
+
+        if !path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("event")
+        {
             continue;
         }
-        let Ok(dev) = Device::open(&path) else { continue };
-        let id = dev.input_id();
-        if id.vendor() == VENDOR
-            && id.product() == PRODUCT
-            && dev.supported_keys().is_some_and(|k| {
-                k.contains(KeyCode::KEY_A) && k.contains(KeyCode::KEY_I)
-            })
+
+        let Ok(dev) = Device::open(&path) else {
+            continue;
+        };
+
+        let input_id = dev.input_id();
+        if input_id.vendor() == 0x046d
+            && input_id.product() == 0xc541
+            && dev
+                .supported_keys()
+                .is_some_and(|k| k.contains(KeyCode::KEY_A) && k.contains(KeyCode::KEY_I))
         {
             return Ok(dev);
         }
     }
-    Err("G915 keyboard (046d:c541) not found".into())
+
+    bail!("keyboard not found")
 }
 
 fn is_chatter(now: Instant, last_down: Option<Instant>, last_up: Option<Instant>) -> bool {
@@ -34,32 +43,22 @@ fn is_chatter(now: Instant, last_down: Option<Instant>, last_up: Option<Instant>
         || last_down.is_some_and(|t| now.duration_since(t) < DEBOUNCE)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut physical = find_keyboard()?;
-    let keys: AttributeSet<KeyCode> = physical
+fn main() -> color_eyre::Result<()> {
+    let mut keyboard = find_keyboard()?;
+
+    let keys = keyboard
         .supported_keys()
-        .ok_or("keyboard has no key capabilities")?
-        .iter()
-        .collect();
-    let msc: AttributeSet<MiscCode> = physical
-        .misc_properties()
-        .map(|s| s.iter().collect())
-        .unwrap_or_default();
+        .wrap_err("keyboard has no key capabilities")?;
 
     let mut virtual_kbd = VirtualDevice::builder()?
         .name("G915 Stutter Fix")
-        .input_id(physical.input_id())
-        .with_keys(&keys)?
-        .with_msc(&msc)?
+        .input_id(keyboard.input_id())
+        .with_keys(keys)?
+        // .with_msc(&msc)?
         .build()?;
 
-    // Physical device is grabbed only after its replacement exists.
-    physical.grab()?;
-    eprintln!(
-        "filtering A and I ({} ms) on {} — Ctrl-C to stop",
-        DEBOUNCE.as_millis(),
-        physical.name().unwrap_or("G915")
-    );
+    keyboard.grab()?;
+    eprintln!("started!",);
 
     // Slot 0 = A, slot 1 = I.
     let mut last_down: [Option<Instant>; 2] = [None, None];
@@ -69,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut batch: Vec<InputEvent> = Vec::new();
 
     loop {
-        for ev in physical.fetch_events()? {
+        for ev in keyboard.fetch_events()? {
             match ev.event_type() {
                 EventType::SYNCHRONIZATION => {
                     // emit() appends its own SYN_REPORT, so don't forward ours.
@@ -135,7 +134,11 @@ mod tests {
         let now = Instant::now();
         assert!(is_chatter(now, None, Some(now - Duration::from_millis(22))));
         assert!(is_chatter(now, Some(now - Duration::from_millis(10)), None));
-        assert!(!is_chatter(now, None, Some(now - Duration::from_millis(100))));
+        assert!(!is_chatter(
+            now,
+            None,
+            Some(now - Duration::from_millis(100))
+        ));
         assert!(!is_chatter(now, None, None));
     }
 }
